@@ -1,0 +1,34 @@
+# Scoped identity for the demo agent: read-only across the cluster, able to
+# edit workloads only in the "demo" namespace. Chaperone impersonates this
+# user, so RBAC is the outer bound on anything the agent can do.
+apiVersion: v1
+kind: Namespace
+metadata:
+  name: demo
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: ClusterRoleBinding
+metadata:
+  name: chaperone-agent-view
+subjects:
+  - kind: User
+    name: chaperone-agent
+    apiGroup: rbac.authorization.k8s.io
+roleRef:
+  kind: ClusterRole
+  name: view
+  apiGroup: rbac.authorization.k8s.io
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: RoleBinding
+metadata:
+  name: chaperone-agent-edit
+  namespace: demo
+subjects:
+  - kind: User
+    name: chaperone-agent
+    apiGroup: rbac.authorization.k8s.io
+roleRef:
+  kind: ClusterRole
+  name: edit
+  apiGroup: rbac.authorization.k8s.io

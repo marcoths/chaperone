@@ -1,0 +1,3 @@
+bin/
+audit.jsonl
+agent.kubeconfig
