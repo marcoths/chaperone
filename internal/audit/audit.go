@@ -13,6 +13,8 @@ import (
 const (
 	DecisionAllow = "allow"
 	DecisionDeny  = "deny"
+	// DecisionHold means the request was parked as a plan awaiting approval.
+	DecisionHold = "hold"
 )
 
 // Event is a single audited request. Fields mirror the Kubernetes request
@@ -46,6 +48,9 @@ type Event struct {
 	// rejected upstream (RBAC, admission); that shows up in Status.
 	Decision string `json:"decision"`
 	Reason   string `json:"reason,omitempty"`
+	// PlanID links a held request, and the retry that later spends its
+	// approval, to the plan.
+	PlanID string `json:"planId,omitempty"`
 
 	Status     int   `json:"status"`
 	DurationMS int64 `json:"durationMs"`

@@ -22,6 +22,8 @@ import (
 	clientcmdapi "k8s.io/client-go/tools/clientcmd/api"
 
 	"github.com/marcoths/chaperone/internal/audit"
+	"github.com/marcoths/chaperone/internal/control"
+	"github.com/marcoths/chaperone/internal/plan"
 	"github.com/marcoths/chaperone/internal/proxy"
 )
 
@@ -32,7 +34,9 @@ func main() {
 		SilenceUsage:  true,
 		SilenceErrors: true,
 	}
-	root.AddCommand(proxyCmd())
+	socket := root.PersistentFlags().String("control-socket", control.DefaultSocket(), "Unix socket for listing and deciding plans")
+	root.AddCommand(proxyCmd(socket))
+	root.AddCommand(planCmds(socket)...)
 
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer stop()
@@ -52,10 +56,13 @@ type proxyFlags struct {
 	agent           string
 	allowExec       bool
 	writeKubeconfig string
+	hold            string
+	planTTL         time.Duration
+	controlSocket   *string
 }
 
-func proxyCmd() *cobra.Command {
-	f := &proxyFlags{}
+func proxyCmd(socket *string) *cobra.Command {
+	f := &proxyFlags{controlSocket: socket}
 	cmd := &cobra.Command{
 		Use:   "proxy",
 		Short: "Run the proxy that agents use in place of the API server",
@@ -73,6 +80,8 @@ func proxyCmd() *cobra.Command {
 	fl.StringVar(&f.auditLog, "audit-log", "-", "file to append audit events to, or - for stdout")
 	fl.StringVar(&f.agent, "agent", "agent", "label for the caller, recorded in the audit log")
 	fl.BoolVar(&f.allowExec, "allow-exec", false, "permit exec, attach, port-forward and proxy subresources")
+	fl.StringVar(&f.hold, "hold", string(proxy.HoldDeletes), "what waits for approval: deletes, mutations or none")
+	fl.DurationVar(&f.planTTL, "plan-ttl", 15*time.Minute, "how long a plan waits for a decision, and how long an approval stays usable")
 	fl.StringVar(&f.writeKubeconfig, "write-kubeconfig", "", "write a kubeconfig pointing at the proxy to this path, to hand to the agent")
 	_ = cmd.MarkFlagRequired("as")
 	return cmd
@@ -82,6 +91,10 @@ func runProxy(ctx context.Context, f *proxyFlags) error {
 	// There is no agent authentication yet, so anything that can reach the
 	// listener acts as the impersonated identity.
 	if err := requireLoopback(f.listen); err != nil {
+		return err
+	}
+	hold, err := proxy.ParseHoldMode(f.hold)
+	if err != nil {
 		return err
 	}
 
@@ -106,15 +119,27 @@ func runProxy(ctx context.Context, f *proxyFlags) error {
 	}
 	defer closeAudit()
 
+	plans := plan.NewStore(f.planTTL)
 	handler, err := proxy.NewHandler(proxy.Options{
 		Upstream:  cfg,
 		Agent:     f.agent,
 		AllowExec: f.allowExec,
+		Hold:      hold,
+		Plans:     plans,
 		Audit:     audit.NewLogger(auditOut),
 	})
 	if err != nil {
 		return err
 	}
+
+	controlLn, err := control.Listen(*f.controlSocket)
+	if err != nil {
+		return fmt.Errorf("opening control socket: %w", err)
+	}
+	defer os.Remove(*f.controlSocket)
+	controlSrv := &http.Server{Handler: control.NewHandler(plans), ReadHeaderTimeout: 10 * time.Second}
+	defer controlSrv.Close()
+	go func() { _ = controlSrv.Serve(controlLn) }()
 
 	ln, err := net.Listen("tcp", f.listen)
 	if err != nil {
@@ -128,7 +153,7 @@ func runProxy(ctx context.Context, f *proxyFlags) error {
 		}
 	}
 
-	slog.Info("chaperone listening", "addr", addr, "upstream", cfg.Host, "actingAs", who, "allowExec", f.allowExec)
+	slog.Info("chaperone listening", "addr", addr, "upstream", cfg.Host, "actingAs", who, "hold", hold, "allowExec", f.allowExec)
 
 	srv := &http.Server{Handler: handler, ReadHeaderTimeout: 10 * time.Second}
 	errCh := make(chan error, 1)

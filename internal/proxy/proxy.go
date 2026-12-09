@@ -27,6 +27,7 @@ import (
 	"k8s.io/client-go/transport"
 
 	"github.com/marcoths/chaperone/internal/audit"
+	"github.com/marcoths/chaperone/internal/plan"
 )
 
 // RequestIDHeader is set on every response so callers can find the matching
@@ -45,13 +46,20 @@ type Options struct {
 	Agent string
 	// AllowExec permits exec, attach, port-forward and proxy subresources.
 	AllowExec bool
-	Audit     *audit.Logger
+	// Hold selects which mutations wait for approval; Plans stores them.
+	Hold  HoldMode
+	Plans *plan.Store
+	Audit *audit.Logger
 }
 
 type Handler struct {
 	opts     Options
 	upstream http.Handler
 	resolver *request.RequestInfoFactory
+	// target and client are for chaperone's own upstream calls (reading
+	// the current object, dry runs); they carry the same identity.
+	target *url.URL
+	client *http.Client
 }
 
 func NewHandler(opts Options) (*Handler, error) {
@@ -83,9 +91,14 @@ func NewHandler(opts Options) (*Handler, error) {
 	up.UseLocationHost = true
 	up.AppendLocationPath = strings.Trim(target.Path, "/") != ""
 
+	if opts.Plans == nil {
+		opts.Plans = plan.NewStore(15 * time.Minute)
+	}
 	return &Handler{
 		opts:     opts,
 		upstream: up,
+		target:   target,
+		client:   &http.Client{Transport: rt, Timeout: 30 * time.Second},
 		resolver: &request.RequestInfoFactory{
 			APIPrefixes:          sets.NewString("api", "apis"),
 			GrouplessAPIPrefixes: sets.NewString("api"),
@@ -147,7 +160,9 @@ func (h *Handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	}
 	ev.Verb = info.Verb
 	ev.Mutating = isMutating(r.Method)
-	ev.DryRun = len(r.URL.Query()["dryRun"]) > 0
+	// A DELETE with a body takes its options from the body, so the query
+	// says nothing there; serveHeld looks inside when it matters.
+	ev.DryRun = queryDryRun(r.URL.Query()) && !(r.Method == http.MethodDelete && r.ContentLength != 0)
 	if info.IsResourceRequest {
 		ev.APIGroup, ev.APIVersion = info.APIGroup, info.APIVersion
 		ev.Resource, ev.Subresource = info.Resource, info.Subresource
@@ -166,20 +181,31 @@ func (h *Handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	// The proxy's own credentials are the only ones that go upstream.
 	r.Header.Del("Authorization")
 
+	if h.holds(r, info, ev.DryRun) {
+		finish(h.serveHeld(w, r, info, &ev))
+		return
+	}
+
 	var body *hashingBody
 	if ev.Mutating && r.Body != nil && r.Body != http.NoBody {
 		body = &hashingBody{ReadCloser: r.Body, hash: sha256.New()}
 		r.Body = body
 	}
 
-	sw := &statusWriter{ResponseWriter: w}
-	h.upstream.ServeHTTP(sw, r)
+	status := h.forward(w, r)
 
 	if body != nil && body.n > 0 {
 		ev.BodyBytes = body.n
 		ev.BodySHA256 = hex.EncodeToString(body.hash.Sum(nil))
 	}
-	finish(sw.code())
+	finish(status)
+}
+
+// forward sends the request upstream and returns the response status.
+func (h *Handler) forward(w http.ResponseWriter, r *http.Request) int {
+	sw := &statusWriter{ResponseWriter: w}
+	h.upstream.ServeHTTP(sw, r)
+	return sw.code()
 }
 
 // denyReason returns why chaperone itself refuses a request, or "" to
